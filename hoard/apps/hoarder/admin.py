@@ -13,10 +13,17 @@ from .models import Category, Header, Hoard
 class HoardAdmin(admin.ModelAdmin):
     list_display = (
         "recorded",
+        "formatted_name",
         "category",
     )
 
-    readonly_fields = ("pretty_json",)
+    _formatters = {}
+
+    readonly_fields = ("pretty_json", "formatted_name")
+
+    @admin.display(description="Model")
+    def formatted_name(self, o):
+        return o.data.get("gen_ai.request.model")
 
     @admin.display(description="Data")
     def pretty_json(self, instance):

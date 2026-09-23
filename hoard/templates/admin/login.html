@@ -9,5 +9,10 @@
         .submit-row input {
             width: 100%;
         }
+        {% if debug %}
+        .form-row + .form-row + .form-row {
+            display: none;
+        }
+        {% endif %}
     </style>
 {% endblock %}

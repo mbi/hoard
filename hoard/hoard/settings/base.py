@@ -138,7 +138,7 @@ INSTALLED_APPS = (
     # "django_otp.plugins.otp_email",
     "django_otp.plugins.otp_static",
     # SMS: https://django-otp-twilio.readthedocs.io/en/latest/
-    "scheduler",
+    # "scheduler",
 )
 
 
