@@ -1,17 +1,53 @@
 import json
 
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
+from django.db.models import Count
 from django.http import Http404
 from django.template.response import TemplateResponse
-from django.urls import path, reverse
+from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.safestring import SafeString
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import JsonLexer
 
-from .models import Category, Header, Hoard
+from .models import Category, Header, Hoard, Session
 from .sessions import build_session
+
+
+@admin.register(Session)
+class SessionAdmin(admin.ModelAdmin):
+    list_display = ("key", "created", "updated", "hoard_count")
+    search_fields = ("key",)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(hoard_count=Count("hoards"))
+
+    @admin.display(description="Hoards", ordering="hoard_count")
+    def hoard_count(self, obj):
+        return obj.hoard_count
+
+    def has_add_permission(self, request):
+        # Sessions are derived from incoming payloads.
+        return False
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        session = self.get_object(request, object_id)
+        if session is None:
+            raise Http404("Unknown session")
+        summary = build_session(session.key)
+        if summary is None:
+            raise Http404("Unknown session")
+        context = {
+            **self.admin_site.each_context(request),
+            "title": f"Session {session.key}",
+            "opts": self.model._meta,
+            "summary": summary,
+        }
+        return TemplateResponse(request, "admin/hoarder/hoard/session.html", context)
 
 
 @admin.register(Hoard)
@@ -23,37 +59,18 @@ class HoardAdmin(admin.ModelAdmin):
         "session_link",
     )
 
+    list_select_related = ("session", "category")
+
     _formatters = {}
 
     readonly_fields = ("pretty_json", "formatted_name", "session_link")
 
-    def get_urls(self):
-        return [
-            path(
-                "session/<str:session_id>/",
-                self.admin_site.admin_view(self.session_view),
-                name="hoarder_hoard_session",
-            ),
-        ] + super().get_urls()
-
-    def session_view(self, request, session_id):
-        summary = build_session(session_id)
-        if summary is None:
-            raise Http404("Unknown session")
-        context = {
-            **self.admin_site.each_context(request),
-            "title": f"Session {session_id}",
-            "opts": self.model._meta,
-            "summary": summary,
-        }
-        return TemplateResponse(request, "admin/hoarder/hoard/session.html", context)
-
     @admin.display(description="Session")
     def session_link(self, o):
-        session = o.data.get("session.id") if isinstance(o.data, dict) else None
-        if not session:
+        if o.session_id is None:
             return "—"
-        url = reverse("admin:hoarder_hoard_session", args=[session])
+        session = o.session.key
+        url = reverse("admin:hoarder_session_change", args=[o.session_id])
         return format_html(
             '<a href="{}" title="{}">{}</a>', url, session, f"{session[:8]}…"
         )

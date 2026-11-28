@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from apps.users.models import User
 
-from .models import Category, Header, Hoard
+from .models import Category, Header, Hoard, Session
 from .preprocessing import OPENROUTER_KEYS, flatten_openrouter, messages_sha
 from .sessions import build_session
 
@@ -251,9 +251,7 @@ class PromptDeltaTests(TestCase):
             },
         ]
         payload = {
-            "resourceSpans": [
-                {"scopeSpans": [{"spans": [{"attributes": attributes}]}]}
-            ]
+            "resourceSpans": [{"scopeSpans": [{"spans": [{"attributes": attributes}]}]}]
         }
         return Hoard.objects.create(
             category=self.category, data=flatten_openrouter(payload)
@@ -519,8 +517,7 @@ class SessionViewTests(TestCase):
         self.user = User.objects.create_superuser(
             email="staff@example.com", password="pw"
         )
-        self.url = reverse("admin:hoarder_hoard_session", args=["s1"])
-        Hoard.objects.create(
+        hoard = Hoard.objects.create(
             category=self.category,
             data=flatten_openrouter(
                 otlp_trace(
@@ -532,6 +529,7 @@ class SessionViewTests(TestCase):
                 )
             ),
         )
+        self.url = reverse("admin:hoarder_session_change", args=[hoard.session_id])
 
     def test_anonymous_is_redirected_to_admin_login(self):
         response = self.client.get(self.url)
@@ -560,7 +558,10 @@ class SessionViewTests(TestCase):
             "django_otp.admin.OTPAdminSite.has_permission", return_value=True
         ):
             response = self.client.get(
-                reverse("admin:hoarder_hoard_session", args=["missing"])
+                reverse(
+                    "admin:hoarder_session_change",
+                    args=["00000000-0000-0000-0000-000000000000"],
+                )
             )
 
         self.assertEqual(response.status_code, 404)
@@ -574,6 +575,96 @@ class SessionViewTests(TestCase):
             response = self.client.get(reverse("admin:hoarder_hoard_changelist"))
 
         self.assertContains(response, self.url)
+
+    def test_session_changelist_lists_sessions(self):
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(reverse("admin:hoarder_session_changelist"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "s1")
+        self.assertContains(response, self.url)
+
+    def test_renders_markdown_and_escapes_raw_html(self):
+        Hoard.objects.create(
+            category=self.category,
+            data=flatten_openrouter(
+                otlp_trace(
+                    [{"role": "user", "content": "show **bold** and `code`"}],
+                    "**done** <script>alert(1)</script>",
+                    session="md",
+                )
+            ),
+        )
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(
+                reverse(
+                    "admin:hoarder_session_change",
+                    args=[Session.objects.get(key="md").pk],
+                )
+            )
+
+        self.assertContains(response, "<strong>bold</strong>")
+        self.assertContains(response, "<strong>done</strong>")
+        self.assertContains(response, "<code>code</code>")
+        self.assertNotContains(response, "<script>alert")
+
+
+class SessionLinkTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(
+            name="OpenRouter",
+            slug="orl",
+            preprocessors=["apps.hoarder.preprocessing.flatten_openrouter"],
+        )
+
+    def post(self, session="s1"):
+        body = otlp_trace([{"role": "user", "content": "hi"}], "ok", session=session)
+        response = self.client.post(
+            "/api/hoard/orl",
+            data=json.dumps(body),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        return Hoard.objects.get(pk=response.json()["id"])
+
+    def test_creates_and_links_session(self):
+        hoard = self.post()
+
+        self.assertEqual(hoard.session.key, "s1")
+        self.assertEqual(Session.objects.count(), 1)
+
+    def test_reuses_session_for_same_key(self):
+        first = self.post()
+        second = self.post()
+
+        self.assertEqual(Session.objects.count(), 1)
+        self.assertEqual(first.session_id, second.session_id)
+
+    def test_creates_distinct_sessions_per_key(self):
+        first = self.post("s1")
+        second = self.post("s2")
+
+        self.assertNotEqual(first.session_id, second.session_id)
+        self.assertEqual(Session.objects.count(), 2)
+
+    def test_payload_without_session_id_leaves_fk_null(self):
+        response = self.client.post(
+            "/api/hoard/orl",
+            data=json.dumps({"event": "click"}),
+            content_type="application/json",
+        )
+
+        hoard = Hoard.objects.get(pk=response.json()["id"])
+        self.assertIsNone(hoard.session)
+        self.assertEqual(Session.objects.count(), 0)
 
 
 class RecordViewTests(TestCase):

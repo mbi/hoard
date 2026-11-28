@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.14.*"
 
 [[package]]
@@ -544,6 +544,7 @@ dependencies = [
     { name = "flake8" },
     { name = "gunicorn" },
     { name = "ipython" },
+    { name = "markdown-it-py" },
     { name = "pre-commit" },
     { name = "psycopg2-binary" },
     { name = "ptpython" },
@@ -577,6 +578,7 @@ requires-dist = [
     { name = "flake8", specifier = ">=7.3.0" },
     { name = "gunicorn", specifier = ">=25.1.0" },
     { name = "ipython", specifier = ">=9.10.0" },
+    { name = "markdown-it-py", specifier = ">=4.2.0" },
     { name = "pre-commit", specifier = ">=4.5.1" },
     { name = "psycopg2-binary", specifier = ">=2.9.11" },
     { name = "ptpython", specifier = ">=3.0.32" },

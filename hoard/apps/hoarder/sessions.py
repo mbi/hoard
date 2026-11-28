@@ -1,6 +1,6 @@
 """Rebuild an OpenRouter session as a chat transcript for the admin viewer.
 
-A session is every Hoard sharing ``data["session.id"]``, in ``recorded``
+A session is every Hoard linked to the same ``Session`` row, in ``recorded``
 order. Prompts are stored as deltas against the previous row of the session
 (see flatten_openrouter), so the transcript walks the stored message lists
 once and appends them in order.
@@ -8,8 +8,6 @@ once and appends them in order.
 
 import hashlib
 import json
-
-from django.db.models.fields.json import KeyTextTransform
 
 from .models import Hoard
 
@@ -139,9 +137,7 @@ def _turn_meta(data, row):
         "response_id": data.get("gen_ai.response.id"),
         "cost": data.get("trace.metadata.openrouter_generation.usage"),
         "cost_cache": data.get("trace.metadata.openrouter_generation.usage_cache"),
-        "tokens_prompt": data.get(
-            "span.metadata.openrouter_generation.tokens_prompt"
-        ),
+        "tokens_prompt": data.get("span.metadata.openrouter_generation.tokens_prompt"),
         "tokens_completion": data.get(
             "span.metadata.openrouter_generation.tokens_completion"
         ),
@@ -166,8 +162,7 @@ def _attach(reply, message, row_id):
 
 def session_hoards(session):
     return (
-        Hoard.objects.annotate(prompt_session=KeyTextTransform("session.id", "data"))
-        .filter(prompt_session=session)
+        Hoard.objects.filter(session__key=session)
         .order_by("recorded", "id")
         .values("id", "recorded", "data")
     )

@@ -1,7 +1,6 @@
 """Rewrite OpenRouter rows to the compact payload format."""
 
 from django.core.management.base import BaseCommand
-from django.db.models.fields.json import KeyTextTransform
 
 from apps.hoarder.models import Category, Hoard
 from apps.hoarder.preprocessing import (
@@ -37,9 +36,9 @@ class Command(BaseCommand):
         ]
         rows = Hoard.objects.filter(category_id__in=categories)
         sessions = (
-            rows.annotate(prompt_session=KeyTextTransform("session.id", "data"))
-            .values_list("prompt_session", flat=True)
+            rows.exclude(session__isnull=True)
             .order_by()
+            .values_list("session_id", flat=True)
             .distinct()
         )
         if options["limit"]:
@@ -48,8 +47,7 @@ class Command(BaseCommand):
         processed = skipped = 0
         for session in sessions:
             chain = (
-                rows.annotate(prompt_session=KeyTextTransform("session.id", "data"))
-                .filter(prompt_session=session)
+                rows.filter(session_id=session)
                 .order_by("recorded", "id")
                 .only("id", "data", "recorded")
             )
@@ -60,7 +58,11 @@ class Command(BaseCommand):
                     continue
                 meta = row.data.get("prompt")
                 if isinstance(meta, dict) and "sha" in meta:
-                    previous = {"id": row.id, "sha": meta["sha"], "len": meta.get("len")}
+                    previous = {
+                        "id": row.id,
+                        "sha": meta["sha"],
+                        "len": meta.get("len"),
+                    }
                     skipped += 1
                     continue
                 data = dedupe_openrouter_prompt(slim_openrouter(row.data), previous)
@@ -82,11 +84,7 @@ class Command(BaseCommand):
             if batch:
                 Hoard.objects.bulk_update(batch, ["data"])
 
-        orphans = (
-            rows.annotate(prompt_session=KeyTextTransform("session.id", "data"))
-            .filter(prompt_session__isnull=True)
-            .only("id", "data")
-        )
+        orphans = rows.filter(session__isnull=True).only("id", "data")
         for row in orphans.iterator(chunk_size=batch_size):
             data = slim_openrouter(row.data)
             if data == row.data:

@@ -4,7 +4,6 @@ import hashlib
 import json
 
 import sentry_sdk
-from django.db.models.fields.json import KeyTextTransform
 
 # OpenRouter OTLP attributes kept by flatten_openrouter, flattened to dotted
 # keys. Everything else is dropped: span.output keeps only the completion and
@@ -105,10 +104,7 @@ def _previous_prompt(session):
 
     try:
         row = (
-            Hoard.objects.annotate(
-                prompt_session=KeyTextTransform("session.id", "data")
-            )
-            .filter(prompt_session=session)
+            Hoard.objects.filter(session__key=session)
             .order_by("-recorded")
             .values("id", "data")
             .first()

@@ -4,8 +4,9 @@ import uuid
 import sentry_sdk
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models.fields.json import KeyTextTransform
 from django.utils.module_loading import import_string
+
+from apps.cruncher.models import TimestampedModelMixin, UniversalModelMixin
 
 
 def validate_preprocessors(value):
@@ -20,6 +21,25 @@ def validate_preprocessors(value):
             ) from exc
         if not callable(fn):
             raise ValidationError(f"Preprocessor {path!r} is not callable.")
+
+
+SESSION_KEY_MAX_LENGTH = 255
+
+
+def session_key(data):
+    """Return the external session identifier carried by a payload, if any."""
+    if not isinstance(data, dict):
+        return None
+    value = data.get("session.id")
+    if isinstance(value, str):
+        key = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        key = str(value)
+    else:
+        return None
+    if not key or len(key) > SESSION_KEY_MAX_LENGTH:
+        return None
+    return key
 
 
 class Category(models.Model):
@@ -74,6 +94,29 @@ class Header(models.Model):
         return f"{self.category.name}: {self.key}"
 
 
+class Session(UniversalModelMixin, TimestampedModelMixin):
+    key = models.CharField(
+        max_length=SESSION_KEY_MAX_LENGTH,
+        unique=True,
+        help_text="External session identifier, from the payload's session.id.",
+    )
+
+    class Meta:
+        ordering = ["-created"]
+
+    def __str__(self) -> str:
+        return self.key
+
+    @classmethod
+    def for_data(cls, data):
+        """Return the session for a payload, creating it if needed."""
+        key = session_key(data)
+        if key is None:
+            return None
+        session, _ = cls.objects.get_or_create(key=key)
+        return session
+
+
 class Hoard(models.Model):
     id = models.UUIDField(
         default=uuid.uuid4, editable=False, primary_key=True, db_index=True
@@ -81,8 +124,25 @@ class Hoard(models.Model):
     category = models.ForeignKey(
         Category, on_delete=models.CASCADE, related_name="hoards"
     )
+    session = models.ForeignKey(
+        Session,
+        on_delete=models.SET_NULL,
+        related_name="hoards",
+        null=True,
+        blank=True,
+    )
     recorded = models.DateTimeField(auto_now_add=True)
     data = models.JSONField(default=dict, editable=False)
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if self.session_id is None and (
+            update_fields is None or "session" in update_fields
+        ):
+            session = Session.for_data(self.data)
+            if session is not None:
+                self.session = session
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return f"{self.category.name}: {str(self.data)[:100]}..."
@@ -118,10 +178,3 @@ class Hoard(models.Model):
 
     class Meta:
         ordering = ["-recorded"]
-        indexes = [
-            models.Index(
-                KeyTextTransform("session.id", "data"),
-                models.F("recorded").desc(),
-                name="hoard_session_recorded_idx",
-            ),
-        ]
