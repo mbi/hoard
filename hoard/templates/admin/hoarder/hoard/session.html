@@ -1,0 +1,243 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+    .session-view { max-width: 1100px; }
+    .session-view .summary { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0 0 1rem; }
+    .session-view .chip {
+        border: 1px solid var(--hairline-color);
+        border-radius: 999px;
+        padding: .1rem .6rem;
+        font-size: .75rem;
+        color: var(--body-quiet-color);
+    }
+    .session-view .thread {
+        margin: 0 0 1.75rem;
+        padding-top: .25rem;
+    }
+    .session-view .thread-head {
+        border-bottom: 1px solid var(--hairline-color);
+        margin-bottom: .75rem;
+        padding-bottom: .4rem;
+    }
+    .session-view .thread-head h2 { margin: 0 0 .35rem; }
+    .session-view .chat { display: flex; flex-direction: column; gap: .75rem; }
+    .session-view .msg {
+        border: 1px solid var(--hairline-color);
+        border-radius: 6px;
+        padding: .55rem .8rem;
+        background: var(--body-bg);
+    }
+    .session-view .msg.user { border-left: 4px solid var(--primary); background: var(--darkened-bg); }
+    .session-view .msg.assistant { border-left: 4px solid #2e7d32; }
+    .session-view .msg.system { border-left: 4px solid var(--hairline-color); }
+    .session-view .msg.tool { border-left: 4px solid #b26a00; }
+    .session-view .msg.history { opacity: .85; }
+    .session-view .role {
+        font-size: .68rem;
+        text-transform: uppercase;
+        letter-spacing: .05em;
+        color: var(--body-quiet-color);
+        margin-bottom: .25rem;
+    }
+    .session-view pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 22rem;
+        overflow: auto;
+        margin: .35rem 0 0;
+        padding: .5rem .6rem;
+        font-size: .78rem;
+        line-height: 1.45;
+        background: var(--darkened-bg);
+        border-radius: 4px;
+    }
+    .session-view .assistant > pre.reply { background: transparent; padding-left: 0; }
+    .session-view details > summary { cursor: pointer; font-size: .8rem; color: var(--link-fg); }
+    .session-view details.call, .session-view details.msg { margin-top: .4rem; }
+    .session-view .chips { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
+    .session-view .chips span {
+        border: 1px solid var(--hairline-color);
+        border-radius: 999px;
+        padding: 0 .5rem;
+        font-size: .7rem;
+        color: var(--body-quiet-color);
+    }
+    .session-view .muted { color: var(--body-quiet-color); font-size: .75rem; }
+    .session-view .note {
+        margin: .25rem 0 .5rem;
+        padding: .4rem .7rem;
+        border-radius: 4px;
+        background: var(--message-warning-bg);
+        color: var(--body-fg);
+        font-size: .78rem;
+    }
+    .session-view .footnote { margin-top: 1.5rem; font-size: .75rem; color: var(--body-quiet-color); }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Home</a> &rsaquo;
+    <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a> &rsaquo;
+    <a href="{% url 'admin:hoarder_hoard_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a> &rsaquo;
+    Session {{ summary.session|truncatechars:24 }}
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main" class="session-view">
+    <h1>Session <code>{{ summary.session }}</code></h1>
+
+    <div class="summary">
+        <span class="chip">{{ summary.requests }} request{{ summary.requests|pluralize }}</span>
+        <span class="chip">{{ summary.threads|length }} conversation{{ summary.threads|length|pluralize }}</span>
+        {% if summary.cost is not None %}<span class="chip">cost ${{ summary.cost|floatformat:4 }}</span>{% endif %}
+        {% if summary.tokens_prompt is not None %}<span class="chip">{{ summary.tokens_prompt }} prompt tokens</span>{% endif %}
+        {% if summary.tokens_completion is not None %}<span class="chip">{{ summary.tokens_completion }} completion tokens</span>{% endif %}
+        {% if summary.rewrites %}<span class="chip">{{ summary.rewrites }} rewritten prompt{{ summary.rewrites|pluralize }}</span>{% endif %}
+        <span class="chip">{{ summary.started|date:"Y-m-d H:i:s" }} → {{ summary.ended|date:"H:i:s" }}</span>
+        {% for model in summary.models %}<span class="chip">{{ model }}</span>{% endfor %}
+    </div>
+
+    {% for thread in summary.threads %}
+    <section class="thread">
+        <div class="thread-head">
+            <h2>{{ thread.label }}</h2>
+            <div class="summary">
+                <span class="chip">{{ thread.requests }} request{{ thread.requests|pluralize }}</span>
+                {% if thread.cost is not None %}<span class="chip">${{ thread.cost|floatformat:4 }}</span>{% endif %}
+                {% if thread.tokens_prompt is not None %}<span class="chip">in {{ thread.tokens_prompt }}</span>{% endif %}
+                {% if thread.tokens_completion is not None %}<span class="chip">out {{ thread.tokens_completion }}</span>{% endif %}
+                <span class="chip">{{ thread.started|date:"H:i:s" }} → {{ thread.ended|date:"H:i:s" }}</span>
+                {% for model in thread.models %}<span class="chip">{{ model }}</span>{% endfor %}
+            </div>
+        </div>
+
+        <div class="chat">
+            {% for turn in thread.turns %}
+                {% if turn.rewrite %}
+                    <div class="note">
+                        Rewritten prompt: it diverges from this conversation's previous request,
+                        the messages below are its new tail.
+                        <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">Open stored payload</a>
+                    </div>
+                {% endif %}
+                {% if turn.overflow %}
+                    <div class="muted">
+                        Showing the last {{ turn.context|length }} of {{ turn.context_total }} new messages
+                        — <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">full payload</a>
+                    </div>
+                {% endif %}
+
+                {% if turn.raw_prompt %}
+                    <div class="msg user">
+                        <div class="role">prompt</div>
+                        <pre>{{ turn.raw_prompt.text }}</pre>
+                        {% if turn.raw_prompt.truncated %}
+                            <div class="muted">truncated at {{ turn.raw_prompt.text|length }} of {{ turn.raw_prompt.size }} chars
+                                — <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">full payload</a></div>
+                        {% endif %}
+                    </div>
+                {% endif %}
+
+                {% for message in turn.context %}
+                    {% if message.role == "tool" %}
+                        <details class="msg tool">
+                            <summary>
+                                <span class="role">tool result</span>
+                                {% if message.call_name %}<code>{{ message.call_name }}</code>{% endif %}
+                                {% if message.id %}<span class="muted">{{ message.id }}</span>{% endif %}
+                            </summary>
+                            <pre>{{ message.text.text }}</pre>
+                            {% if message.text.truncated %}
+                                <div class="muted">truncated at {{ message.text.text|length }} of {{ message.text.size }} chars
+                                    — <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">full payload</a></div>
+                            {% endif %}
+                        </details>
+                    {% elif message.role == "system" %}
+                        <details class="msg system">
+                            <summary><span class="role">system prompt</span> {{ message.text.size }} chars</summary>
+                            <pre>{{ message.text.text }}</pre>
+                            {% if message.text.truncated %}
+                                <div class="muted">truncated
+                                    — <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">full payload</a></div>
+                            {% endif %}
+                        </details>
+                    {% else %}
+                        <div class="msg {{ message.role }}{% if message.role == 'assistant' %} history{% endif %}">
+                            <div class="role">{{ message.role }}</div>
+                            {% if message.text.text %}<pre>{{ message.text.text }}</pre>{% endif %}
+                            {% if message.text.truncated %}
+                                <div class="muted">truncated at {{ message.text.text|length }} of {{ message.text.size }} chars
+                                    — <a href="{% url 'admin:hoarder_hoard_change' turn.id %}">full payload</a></div>
+                            {% endif %}
+                            {% for call in message.tool_calls %}
+                                <details class="call">
+                                    <summary><code>{{ call.name }}</code>(…) <span class="muted">{{ call.id }}</span></summary>
+                                    <pre>{{ call.arguments.text }}</pre>
+                                </details>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                {% endfor %}
+
+                <div class="msg assistant">
+                    <div class="role">assistant{% if turn.model %} · {{ turn.model }}{% endif %}</div>
+
+                    {% if turn.reply.text %}
+                        <pre class="reply">{{ turn.reply.text }}</pre>
+                    {% else %}
+                        <div class="muted">No text reply.</div>
+                    {% endif %}
+
+                    {% for call in turn.reply.tool_calls %}
+                        <details class="call">
+                            <summary><code>{{ call.name }}</code>(…) <span class="muted">{{ call.id }}</span></summary>
+                            <pre>{{ call.arguments.text }}</pre>
+                            {% if call.arguments.truncated %}
+                                <div class="muted">truncated
+                                    — <a href="{% url 'admin:hoarder_hoard_change' turn.reply.source|default:turn.id %}">full payload</a></div>
+                            {% endif %}
+                        </details>
+                    {% endfor %}
+
+                    {% if turn.reply.reasoning %}
+                        <details class="call">
+                            <summary>Reasoning ({{ turn.reply.reasoning.size }} chars)</summary>
+                            <pre>{{ turn.reply.reasoning.text }}</pre>
+                            {% if turn.reply.reasoning.truncated %}
+                                <div class="muted">truncated
+                                    — <a href="{% url 'admin:hoarder_hoard_change' turn.reply.source|default:turn.id %}">full payload</a></div>
+                            {% endif %}
+                        </details>
+                    {% endif %}
+
+                    <div class="chips">
+                        <span>{{ turn.recorded|date:"H:i:s" }}</span>
+                        {% if turn.provider %}<span>{{ turn.provider }}</span>{% endif %}
+                        {% if turn.latency %}<span>{{ turn.latency }} ms</span>{% endif %}
+                        {% if turn.tokens_prompt is not None %}<span>in {{ turn.tokens_prompt }}</span>{% endif %}
+                        {% if turn.tokens_completion is not None %}<span>out {{ turn.tokens_completion }}</span>{% endif %}
+                        {% if turn.tokens_cached %}<span>cached {{ turn.tokens_cached }}</span>{% endif %}
+                        {% if turn.cost is not None %}<span>${{ turn.cost|floatformat:6 }}</span>{% endif %}
+                        {% if turn.cost_cache is not None %}<span>cache ${{ turn.cost_cache|floatformat:6 }}</span>{% endif %}
+                        {% if turn.response_id %}<span>id {{ turn.response_id }}</span>{% endif %}
+                        <span><a href="{% url 'admin:hoarder_hoard_change' turn.id %}">payload</a></span>
+                    </div>
+                </div>
+            {% endfor %}
+        </div>
+    </section>
+    {% empty %}
+        <p>No messages in this session.</p>
+    {% endfor %}
+
+    <p class="footnote">
+        Prompts are rebuilt from the stored deltas. A session id can carry several interleaved
+        conversations, split here by their system prompt. Tool output, reasoning and arguments are
+        previews; the linked payload holds the full data. The final generation's tool calls and
+        reasoning are not stored (only its text reply).
+    </p>
+</div>
+{% endblock %}
