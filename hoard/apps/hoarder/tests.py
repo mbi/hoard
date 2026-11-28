@@ -1,10 +1,47 @@
 import json
+from io import StringIO
+from unittest import mock
 
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.test import TestCase
+from django.urls import reverse
+
+from apps.users.models import User
 
 from .models import Category, Header, Hoard
-from .preprocessing import OPENROUTER_KEYS, flatten_openrouter
+from .preprocessing import OPENROUTER_KEYS, flatten_openrouter, messages_sha
+from .sessions import build_session
+
+
+def otlp_trace(messages, completion, session="s1", model="m1"):
+    attributes = [
+        {"key": "session.id", "value": {"stringValue": session}},
+        {
+            "key": "span.input",
+            "value": {"stringValue": json.dumps({"messages": messages})},
+        },
+        {
+            "key": "span.output",
+            "value": {"stringValue": json.dumps({"completion": completion})},
+        },
+        {"key": "gen_ai.request.model", "value": {"stringValue": model}},
+        {
+            "key": "span.metadata.openrouter_generation.tokens_prompt",
+            "value": {"intValue": 10 * len(messages)},
+        },
+        {
+            "key": "span.metadata.openrouter_generation.tokens_completion",
+            "value": {"intValue": 5},
+        },
+        {
+            "key": "trace.metadata.openrouter_generation.usage",
+            "value": {"doubleValue": 0.01},
+        },
+    ]
+    return {
+        "resourceSpans": [{"scopeSpans": [{"spans": [{"attributes": attributes}]}]}]
+    }
 
 
 def add_one(data):
@@ -145,10 +182,13 @@ class FlattenOpenrouterTests(TestCase):
         result = flatten_openrouter(payload)
 
         self.assertEqual(
+            result.pop("prompt"),
+            {"sha": messages_sha([]), "len": 0},
+        )
+        self.assertEqual(
             result,
             {
                 "session.id": "sess-1",
-                "trace.metadata.provider_responses": [{"id": "req_1", "status": 200}],
                 "trace.metadata.openrouter_generation.usage": 0.00188,
                 "trace.metadata.openrouter_generation.usage_upstream": 0.00188,
                 "trace.metadata.openrouter_generation.usage_cache": None,
@@ -160,9 +200,8 @@ class FlattenOpenrouterTests(TestCase):
                 "span.metadata.openrouter_generation.tokens_prompt": 42547,
                 "span.metadata.openrouter_generation.tokens_completion": 555,
                 "span.input": {"messages": []},
-                "span.output": {"completion": "hi", "reasoning": None},
+                "span.output": {"completion": "hi"},
                 "gen_ai.request.model": "m1",
-                "gen_ai.response.model": "m1",
                 "gen_ai.response.id": "gen-1",
                 "gen_ai.usage.input_tokens.cached": 53568,
             },
@@ -197,6 +236,344 @@ class FlattenOpenrouterTests(TestCase):
     def test_non_otlp_dict_passes_through(self):
         payload = {"event": "click"}
         self.assertEqual(flatten_openrouter(payload), payload)
+
+
+class PromptDeltaTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(name="OpenRouter", slug="orl")
+
+    def record(self, messages, session="sess-1"):
+        attributes = [
+            {"key": "session.id", "value": {"stringValue": session}},
+            {
+                "key": "span.input",
+                "value": {"stringValue": json.dumps({"messages": messages})},
+            },
+        ]
+        payload = {
+            "resourceSpans": [
+                {"scopeSpans": [{"spans": [{"attributes": attributes}]}]}
+            ]
+        }
+        return Hoard.objects.create(
+            category=self.category, data=flatten_openrouter(payload)
+        )
+
+    def test_second_request_stores_only_appended_messages(self):
+        first = self.record([{"role": "system", "content": "sys"}])
+        second = self.record(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ]
+        )
+
+        self.assertEqual(
+            second.data["span.input"]["messages"],
+            [{"role": "user", "content": "hi"}],
+        )
+        self.assertEqual(second.data["prompt"]["base"], str(first.pk))
+        self.assertEqual(second.data["prompt"]["len"], 2)
+        self.assertEqual(
+            second.expanded_data()["span.input"]["messages"],
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+
+    def test_rewritten_prompt_is_stored_in_full(self):
+        self.record([{"role": "user", "content": "a"}])
+        second = self.record([{"role": "user", "content": "b"}])
+
+        self.assertNotIn("base", second.data["prompt"])
+        self.assertEqual(
+            second.data["span.input"]["messages"],
+            [{"role": "user", "content": "b"}],
+        )
+
+    def test_sessions_do_not_share_prompts(self):
+        self.record([{"role": "user", "content": "a"}], session="s1")
+        second = self.record(
+            [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}],
+            session="s2",
+        )
+
+        self.assertNotIn("base", second.data["prompt"])
+        self.assertEqual(
+            second.expanded_data()["span.input"]["messages"],
+            [
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": "b"},
+            ],
+        )
+
+
+class CompactHoardsTests(TestCase):
+    @staticmethod
+    def legacy(messages, session="sess-1"):
+        return {
+            "session.id": session,
+            "span.input": {"messages": messages},
+            "span.output": {"completion": "hi", "rawRequest": {"tools": []}},
+            "trace.metadata.provider_responses": [{"id": "req_1"}],
+            "span.metadata.provider_responses": [{"id": "req_1"}],
+            "gen_ai.request.model": "m1",
+            "gen_ai.response.model": "m1",
+            "gen_ai.response.id": "gen-1",
+        }
+
+    def test_rewrites_legacy_rows_once(self):
+        category = Category.objects.create(
+            name="OpenRouter",
+            slug="orl",
+            preprocessors=["apps.hoarder.preprocessing.flatten_openrouter"],
+        )
+        first = Hoard.objects.create(
+            category=category, data=self.legacy([{"role": "user", "content": "a"}])
+        )
+        second = Hoard.objects.create(
+            category=category,
+            data=self.legacy(
+                [
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b"},
+                ]
+            ),
+        )
+
+        call_command("compact_hoards", stdout=StringIO())
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.data["span.output"], {"completion": "hi"})
+        self.assertEqual(
+            first.data["span.input"]["messages"], [{"role": "user", "content": "a"}]
+        )
+        self.assertEqual(
+            second.data["span.input"]["messages"],
+            [{"role": "assistant", "content": "b"}],
+        )
+        self.assertEqual(second.data["prompt"]["base"], str(first.pk))
+        self.assertEqual(
+            second.expanded_data()["span.input"]["messages"],
+            [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": "b"},
+            ],
+        )
+
+        compacted = second.data
+        call_command("compact_hoards", stdout=StringIO())
+        second.refresh_from_db()
+        self.assertEqual(second.data, compacted)
+
+
+class SessionTranscriptTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(
+            name="OpenRouter",
+            slug="orl",
+            preprocessors=["apps.hoarder.preprocessing.flatten_openrouter"],
+        )
+
+    def add(self, messages, completion, session="s1"):
+        return Hoard.objects.create(
+            category=self.category,
+            data=flatten_openrouter(otlp_trace(messages, completion, session)),
+        )
+
+    def test_builds_turns_across_appended_prompts(self):
+        self.add(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "fix it"},
+            ],
+            "Let me look.",
+        )
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read", "arguments": '{"path": "x.py"}'},
+        }
+        self.add(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "fix it"},
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "reasoning_content": "need the file",
+                    "tool_calls": [call],
+                },
+                {"role": "tool", "content": "print(1)", "tool_call_id": "call_1"},
+            ],
+            "Fixed.",
+        )
+
+        summary = build_session("s1")
+
+        self.assertEqual(summary["requests"], 2)
+        self.assertEqual(summary["models"], ["m1"])
+        first, second = summary["turns"]
+        self.assertEqual([m["role"] for m in first["context"]], ["system", "user"])
+        self.assertEqual(first["reply"]["text"], "Let me look.")
+        self.assertEqual(first["reply"]["reasoning"]["text"], "need the file")
+        self.assertEqual(first["reply"]["tool_calls"][0]["name"], "read")
+        self.assertEqual(second["context"][0]["role"], "tool")
+        self.assertEqual(second["context"][0]["call_name"], "read")
+        self.assertEqual(second["reply"]["text"], "Fixed.")
+
+    def test_rewritten_prompt_is_marked_as_rewrite(self):
+        self.add([{"role": "user", "content": "a"}], "one")
+        self.add([{"role": "user", "content": "b"}], "two")
+
+        summary = build_session("s1")
+
+        self.assertTrue(summary["turns"][1]["rewrite"])
+        self.assertEqual(summary["rewrites"], 1)
+        self.assertEqual(summary["turns"][1]["context"][0]["text"]["text"], "b")
+
+    def test_interleaved_conversations_are_split_by_system_prompt(self):
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read", "arguments": "{}"},
+        }
+        self.add(
+            [
+                {"role": "system", "content": "main sys"},
+                {"role": "user", "content": "do it"},
+            ],
+            "Looking.",
+        )
+        self.add(
+            [
+                {"role": "system", "content": "aux sys"},
+                {"role": "user", "content": "extract"},
+            ],
+            "Memory.",
+        )
+        self.add(
+            [
+                {"role": "system", "content": "main sys"},
+                {"role": "user", "content": "do it"},
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "reasoning_content": "need it",
+                    "tool_calls": [call],
+                },
+                {"role": "tool", "content": "body", "tool_call_id": "call_1"},
+            ],
+            "Done.",
+        )
+
+        summary = build_session("s1")
+
+        self.assertEqual(len(summary["threads"]), 2)
+        main, aux = summary["threads"]
+        self.assertEqual(main["label"], "main sys")
+        self.assertEqual(main["requests"], 2)
+        self.assertEqual(aux["label"], "aux sys")
+        self.assertEqual(aux["requests"], 1)
+        first, second = main["turns"]
+        self.assertEqual(first["reply"]["text"], "Looking.")
+        self.assertEqual(first["reply"]["reasoning"]["text"], "need it")
+        self.assertEqual(first["reply"]["tool_calls"][0]["name"], "read")
+        self.assertEqual([m["role"] for m in second["context"]], ["tool"])
+        self.assertEqual(second["context"][0]["call_name"], "read")
+        self.assertEqual(second["reply"]["text"], "Done.")
+
+    def test_unknown_session_returns_none(self):
+        self.assertIsNone(build_session("nope"))
+
+    def test_long_content_is_previewed(self):
+        self.add([{"role": "user", "content": "x" * 5000}], "ok")
+
+        summary = build_session("s1")
+
+        item = summary["turns"][0]["context"][0]["text"]
+        self.assertTrue(item["truncated"])
+        self.assertEqual(item["size"], 5000)
+
+    def test_long_context_is_truncated_to_the_last_messages(self):
+        messages = [{"role": "user", "content": f"m{i}"} for i in range(70)]
+        self.add(messages, "ok")
+
+        turn = build_session("s1")["turns"][0]
+
+        self.assertEqual(len(turn["context"]), 60)
+        self.assertEqual(turn["overflow"], 10)
+        self.assertEqual(turn["context_total"], 70)
+        self.assertEqual(turn["context"][0]["text"]["text"], "m10")
+
+
+class SessionViewTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(
+            name="OpenRouter",
+            slug="orl",
+            preprocessors=["apps.hoarder.preprocessing.flatten_openrouter"],
+        )
+        self.user = User.objects.create_superuser(
+            email="staff@example.com", password="pw"
+        )
+        self.url = reverse("admin:hoarder_hoard_session", args=["s1"])
+        Hoard.objects.create(
+            category=self.category,
+            data=flatten_openrouter(
+                otlp_trace(
+                    [
+                        {"role": "user", "content": "fix the bug"},
+                        {"role": "assistant", "content": "on it"},
+                    ],
+                    "Fixed.",
+                )
+            ),
+        )
+
+    def test_anonymous_is_redirected_to_admin_login(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+
+    def test_staff_renders_session_transcript(self):
+        self.client.force_login(self.user)
+
+        # The admin site requires an OTP-verified session; the gate itself is
+        # Django's, so bypass it and exercise our view and template.
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "fix the bug")
+        self.assertContains(response, "Fixed.")
+
+    def test_unknown_session_is_404(self):
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(
+                reverse("admin:hoarder_hoard_session", args=["missing"])
+            )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_changelist_links_to_session(self):
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(reverse("admin:hoarder_hoard_changelist"))
+
+        self.assertContains(response, self.url)
 
 
 class RecordViewTests(TestCase):
