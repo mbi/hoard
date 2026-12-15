@@ -1,9 +1,14 @@
 import copy
+import re
 import uuid
 
 import sentry_sdk
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchQuery, SearchVector
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import TextField
+from django.db.models.functions import Cast
 from django.utils.module_loading import import_string
 
 from apps.cruncher.models import TimestampedModelMixin, UniversalModelMixin
@@ -117,6 +122,52 @@ class Session(UniversalModelMixin, TimestampedModelMixin):
         return session
 
 
+SEARCH_CONFIG = "simple"
+
+# Word characters minus "_", mirroring the Postgres tokenizer: SECRET_KEY
+# tokenizes as "secret key", never as one word.
+_SEARCH_WORD = re.compile(r"[^\W_]+")
+
+
+def search_tsquery(term):
+    """Turn a free-text term into a prefix-matching Postgres tsquery.
+
+    Words are ANDed and matched from their start; punctuation only separates
+    words. Word order is deliberately not enforced: GIN rechecks the whole
+    payload for phrase queries, which turns common words into a full scan.
+    A one-letter term (an elision, or operators like "c++") would prefix-match
+    nearly everything: it is dropped unless the term holds nothing else.
+    """
+    words = _SEARCH_WORD.findall(term)
+    if not words:
+        return None
+    if any(len(w) > 1 for w in words):
+        words = [w for w in words if len(w) > 1]
+    words = [w.lower() for w in words]
+    return " & ".join(f"{w}:*" if len(w) > 1 else w for w in words) or None
+
+
+def payload_search_vector():
+    """Full-text vector for a payload, matching the ``Hoard`` search index."""
+    return SearchVector(Cast("data", TextField()), config=SEARCH_CONFIG)
+
+
+class HoardQuerySet(models.QuerySet):
+    def search(self, term):
+        """Restrict to payloads matching ``term`` in any stored JSON value.
+
+        This covers prompts, completions and metadata, across languages.
+        Words match from their start and all must match. Prompt messages are
+        delta-encoded, so a message matches the row where it was first stored.
+        """
+        tsquery = search_tsquery(term)
+        if tsquery is None:
+            return self
+        return self.alias(_search=payload_search_vector()).filter(
+            _search=SearchQuery(tsquery, config=SEARCH_CONFIG, search_type="raw")
+        )
+
+
 class Hoard(models.Model):
     id = models.UUIDField(
         default=uuid.uuid4, editable=False, primary_key=True, db_index=True
@@ -133,6 +184,8 @@ class Hoard(models.Model):
     )
     recorded = models.DateTimeField(auto_now_add=True)
     data = models.JSONField(default=dict, editable=False)
+
+    objects = HoardQuerySet.as_manager()
 
     def save(self, *args, **kwargs):
         update_fields = kwargs.get("update_fields")
@@ -178,3 +231,6 @@ class Hoard(models.Model):
 
     class Meta:
         ordering = ["-recorded"]
+        indexes = [
+            GinIndex(payload_search_vector(), name="hoard_data_search_idx"),
+        ]

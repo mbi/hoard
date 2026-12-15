@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from apps.users.models import User
 
-from .models import Category, Header, Hoard, Session
+from .models import Category, Header, Hoard, Session, search_tsquery
 from .preprocessing import OPENROUTER_KEYS, flatten_openrouter, messages_sha
 from .sessions import build_session
 
@@ -818,3 +818,58 @@ class RecordViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(Hoard.objects.get(pk=response.json()["id"]).data, {"value": 3})
+
+
+class HoardSearchTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(name="Search", slug="search")
+        self.row = Hoard.objects.create(
+            category=self.category,
+            data={
+                "span.input": {
+                    "messages": [
+                        {"role": "user", "content": "Prépare le bon cadeau d'achat"}
+                    ]
+                },
+                "span.output": {"completion": "Le programme de fidélité est prêt."},
+            },
+        )
+        self.other = Hoard.objects.create(
+            category=self.category,
+            data={"span.output": {"completion": "Rien à voir"}},
+        )
+
+    def matches(self, term):
+        return set(Hoard.objects.search(term).values_list("pk", flat=True))
+
+    def test_matches_prompt_and_completion_text(self):
+        self.assertEqual(self.matches("cadeau"), {self.row.pk})
+        self.assertEqual(self.matches("fidélité"), {self.row.pk})
+
+    def test_search_is_case_insensitive_and_prefix_matched(self):
+        self.assertEqual(self.matches("CADEA"), {self.row.pk})
+        self.assertEqual(self.matches("fidélit"), {self.row.pk})
+        self.assertEqual(self.matches("cadeaux"), set())
+
+    def test_every_word_must_match(self):
+        self.assertEqual(self.matches("cadeau fidélité"), {self.row.pk})
+        self.assertEqual(self.matches("cadeau absurde"), set())
+
+    def test_single_letter_terms_are_not_prefix_matched(self):
+        # "c++" must not match every word starting with "c", and elisions in
+        # "d'achat" must not narrow the search down to nothing.
+        self.assertEqual(self.matches("c++"), set())
+        self.assertEqual(self.matches("d'achat"), {self.row.pk})
+
+    def test_quotes_and_punctuation_only_separate_words(self):
+        # Words are ANDed, so word order is not significant.
+        self.assertEqual(self.matches('"programme de fidélité"'), {self.row.pk})
+        self.assertEqual(self.matches('"fidélité de programme"'), {self.row.pk})
+
+    def test_underscored_identifiers_become_anded_words(self):
+        # A phrase query here makes GIN recheck every payload containing
+        # "secret" or "key", which is unusably slow on large payloads.
+        self.assertEqual(search_tsquery("SECRET_KEY"), "secret:* & key:*")
+
+    def test_term_without_words_does_not_filter(self):
+        self.assertEqual(self.matches("!?."), {self.row.pk, self.other.pk})

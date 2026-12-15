@@ -61,9 +61,20 @@ class HoardAdmin(admin.ModelAdmin):
 
     list_select_related = ("session", "category")
 
+    # Non-empty to show the admin search box. The payload is JSON, so the
+    # default field lookups cannot search it: get_search_results does.
+    search_fields = ("data",)
+    search_help_text = (
+        "Full-text search across payloads (prompts, completions, metadata). "
+        "Words match from their start and all must match."
+    )
+
     _formatters = {}
 
     readonly_fields = ("pretty_json", "formatted_name", "session_link")
+
+    def get_search_results(self, request, queryset, search_term):
+        return queryset.search(search_term), False
 
     @admin.display(description="Session")
     def session_link(self, o):
