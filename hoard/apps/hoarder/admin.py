@@ -16,9 +16,55 @@ from .models import Category, Header, Hoard, Session
 from .sessions import build_session
 
 
+class CwdFilter(admin.SimpleListFilter):
+    title = "cwd"
+    parameter_name = "cwd"
+    lookup = "cwd"
+
+    def lookups(self, request, model_admin):
+        values = (
+            Session.objects.exclude(cwd__isnull=True)
+            .exclude(cwd="")
+            .values_list("cwd", flat=True)
+            .distinct()
+            .order_by("cwd")
+        )
+        return [(value, value) for value in values]
+
+    def queryset(self, request, queryset):
+        if self.value() is not None:
+            return queryset.filter(**{self.lookup: self.value()})
+        return queryset
+
+
+class HoardCwdFilter(CwdFilter):
+    lookup = "session__cwd"
+
+
+class ModelFilter(admin.SimpleListFilter):
+    title = "model"
+    parameter_name = "model"
+
+    def lookups(self, request, model_admin):
+        values = (
+            Hoard.objects.exclude(model_key__isnull=True)
+            .exclude(model_key="")
+            .values_list("model_key", flat=True)
+            .distinct()
+            .order_by("model_key")
+        )
+        return [(value, value) for value in values]
+
+    def queryset(self, request, queryset):
+        if self.value() is not None:
+            return queryset.filter(model_key=self.value())
+        return queryset
+
+
 @admin.register(Session)
 class SessionAdmin(admin.ModelAdmin):
     list_display = ("key", "created", "updated", "hoard_count")
+    list_filter = (CwdFilter,)
     search_fields = ("key",)
 
     def get_queryset(self, request):
@@ -26,7 +72,10 @@ class SessionAdmin(admin.ModelAdmin):
 
     @admin.display(description="Hoards", ordering="hoard_count")
     def hoard_count(self, obj):
-        return obj.hoard_count
+        url = reverse("admin:hoarder_hoard_changelist")
+        return format_html(
+            '<a href="{}?session__id__exact={}">{}</a>', url, obj.pk, obj.hoard_count
+        )
 
     def has_add_permission(self, request):
         # Sessions are derived from incoming payloads.
@@ -59,6 +108,7 @@ class HoardAdmin(admin.ModelAdmin):
         "session_link",
     )
 
+    list_filter = (HoardCwdFilter, ModelFilter)
     list_select_related = ("session", "category")
 
     # Non-empty to show the admin search box. The payload is JSON, so the
@@ -88,7 +138,7 @@ class HoardAdmin(admin.ModelAdmin):
 
     @admin.display(description="Model")
     def formatted_name(self, o):
-        return o.data.get("gen_ai.request.model")
+        return o.model_key
 
     @admin.display(description="Data")
     def pretty_json(self, instance):

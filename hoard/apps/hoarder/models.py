@@ -29,6 +29,14 @@ def validate_preprocessors(value):
 
 
 SESSION_KEY_MAX_LENGTH = 255
+SESSION_CWD_MAX_LENGTH = 255
+MODEL_KEY_MAX_LENGTH = 255
+
+_SESSION_CWD_RE = re.compile(
+    r"<system-reminder>\s*Today:\s*\d{4}-\d{2}-\d{2};\s*"
+    r"current working directory:\s*'([^']+)'\.",
+    re.DOTALL,
+)
 
 
 def session_key(data):
@@ -45,6 +53,56 @@ def session_key(data):
     if not key or len(key) > SESSION_KEY_MAX_LENGTH:
         return None
     return key
+
+
+def hoard_model_key(data):
+    """Return the model key carried by a payload, if any."""
+    if not isinstance(data, dict):
+        return None
+    value = data.get("gen_ai.request.model")
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) > MODEL_KEY_MAX_LENGTH:
+        return None
+    return value
+
+
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+            elif isinstance(part, str):
+                parts.append(part)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def session_cwd(data):
+    """Return the last cwd path segment from a payload's session reminder."""
+    if not isinstance(data, dict):
+        return None
+    span_input = data.get("span.input")
+    if not isinstance(span_input, dict):
+        return None
+    messages = span_input.get("messages")
+    if not isinstance(messages, list):
+        return None
+    cwd = None
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        text = _content_text(message.get("content"))
+        for match in _SESSION_CWD_RE.finditer(text):
+            path = match.group(1).rstrip("/\\")
+            segment = re.split(r"[\\/]", path)[-1]
+            if segment and len(segment) <= SESSION_CWD_MAX_LENGTH:
+                cwd = segment
+    return cwd
 
 
 class Category(models.Model):
@@ -105,6 +163,12 @@ class Session(UniversalModelMixin, TimestampedModelMixin):
         unique=True,
         help_text="External session identifier, from the payload's session.id.",
     )
+    cwd = models.CharField(
+        max_length=SESSION_CWD_MAX_LENGTH,
+        blank=True,
+        null=True,
+        help_text="Last segment of the session's working directory.",
+    )
 
     class Meta:
         ordering = ["-created"]
@@ -118,7 +182,13 @@ class Session(UniversalModelMixin, TimestampedModelMixin):
         key = session_key(data)
         if key is None:
             return None
-        session, _ = cls.objects.get_or_create(key=key)
+        cwd = session_cwd(data)
+        session, created = cls.objects.get_or_create(
+            key=key, defaults={"cwd": cwd} if cwd is not None else None
+        )
+        if not created and cwd is not None and cwd != session.cwd:
+            session.cwd = cwd
+            session.save(update_fields=["cwd", "updated"])
         return session
 
 
@@ -184,11 +254,21 @@ class Hoard(models.Model):
     )
     recorded = models.DateTimeField(auto_now_add=True)
     data = models.JSONField(default=dict, editable=False)
+    model_key = models.CharField(
+        max_length=MODEL_KEY_MAX_LENGTH,
+        blank=True,
+        null=True,
+        help_text="Model from the payload's gen_ai.request.model.",
+    )
 
     objects = HoardQuerySet.as_manager()
 
     def save(self, *args, **kwargs):
         update_fields = kwargs.get("update_fields")
+        if update_fields is None or "data" in update_fields:
+            self.model_key = hoard_model_key(self.data)
+            if update_fields is not None and "model_key" not in update_fields:
+                kwargs["update_fields"] = [*update_fields, "model_key"]
         if self.session_id is None and (
             update_fields is None or "session" in update_fields
         ):
@@ -233,4 +313,5 @@ class Hoard(models.Model):
         ordering = ["-recorded"]
         indexes = [
             GinIndex(payload_search_vector(), name="hoard_data_search_idx"),
+            models.Index(fields=["model_key"], name="hoard_model_key_idx"),
         ]

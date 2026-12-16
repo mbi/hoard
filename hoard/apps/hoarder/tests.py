@@ -667,6 +667,128 @@ class SessionLinkTests(TestCase):
         self.assertEqual(Session.objects.count(), 0)
 
 
+class SessionCwdTests(TestCase):
+    reminder = (
+        "<system-reminder>\n"
+        " Today: 2026-12-15; current working directory: "
+        "'/home/marco/Code/unipop'. Do not repeat this information in your "
+        "reply.\n"
+        "</system-reminder>"
+    )
+
+    def setUp(self):
+        self.category = Category.objects.create(
+            name="OpenRouter",
+            slug="orl",
+            preprocessors=["apps.hoarder.preprocessing.flatten_openrouter"],
+        )
+        self.user = User.objects.create_superuser(
+            email="staff@example.com", password="pw"
+        )
+
+    def add(self, messages, session="s1", model="m1"):
+        return Hoard.objects.create(
+            category=self.category,
+            data=flatten_openrouter(
+                otlp_trace(messages, "ok", session=session, model=model)
+            ),
+        )
+
+    def test_extracts_last_cwd_segment_and_updates_it(self):
+        hoard = self.add([{"role": "user", "content": self.reminder}])
+        self.assertEqual(hoard.session.cwd, "unipop")
+
+        changed = self.reminder.replace("/home/marco/Code/unipop", "/work/other/")
+        hoard = self.add(
+            [
+                {"role": "user", "content": self.reminder},
+                {"role": "user", "content": changed},
+            ]
+        )
+        hoard.session.refresh_from_db()
+        self.assertEqual(hoard.session.cwd, "other")
+
+    def test_extracts_cwd_from_content_parts(self):
+        hoard = self.add(
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": self.reminder}],
+                }
+            ]
+        )
+        self.assertEqual(hoard.session.cwd, "unipop")
+
+    def test_admin_lists_filter_by_available_cwds(self):
+        first = self.add([{"role": "user", "content": self.reminder}], session="s1")
+        second_reminder = self.reminder.replace("unipop", "curio")
+        self.add([{"role": "user", "content": second_reminder}], session="s2")
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            sessions = self.client.get(
+                reverse("admin:hoarder_session_changelist"), {"cwd": "unipop"}
+            )
+            hoards = self.client.get(
+                reverse("admin:hoarder_hoard_changelist"), {"cwd": "unipop"}
+            )
+
+        self.assertEqual(
+            [session.key for session in sessions.context["cl"].result_list], ["s1"]
+        )
+        self.assertContains(sessions, "?cwd=curio")
+        self.assertEqual(
+            [str(hoard.pk) for hoard in hoards.context["cl"].result_list],
+            [str(first.pk)],
+        )
+        self.assertContains(hoards, "?cwd=curio")
+
+    def test_hoard_count_links_to_session_hoards(self):
+        first = self.add([{"role": "user", "content": "a"}], session="s1")
+        self.add([{"role": "user", "content": "b"}], session="s2")
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            sessions = self.client.get(reverse("admin:hoarder_session_changelist"))
+            hoards = self.client.get(
+                reverse("admin:hoarder_hoard_changelist"),
+                {"session__id__exact": first.session_id},
+            )
+
+        self.assertContains(
+            sessions,
+            f"{reverse('admin:hoarder_hoard_changelist')}"
+            f"?session__id__exact={first.session_id}",
+        )
+        self.assertEqual(
+            [str(hoard.pk) for hoard in hoards.context["cl"].result_list],
+            [str(first.pk)],
+        )
+
+    def test_model_filter_lists_and_filters_used_models(self):
+        self.add([{"role": "user", "content": "a"}], session="s1", model="m1")
+        second = self.add([{"role": "user", "content": "b"}], session="s2", model="m2")
+        self.client.force_login(self.user)
+
+        with mock.patch(
+            "django_otp.admin.OTPAdminSite.has_permission", return_value=True
+        ):
+            response = self.client.get(
+                reverse("admin:hoarder_hoard_changelist"), {"model": "m2"}
+            )
+
+        self.assertEqual(
+            [str(hoard.pk) for hoard in response.context["cl"].result_list],
+            [str(second.pk)],
+        )
+        self.assertContains(response, "?model=m1")
+        self.assertContains(response, "?model=m2")
+
+
 class RecordViewTests(TestCase):
     def setUp(self):
         self.category = Category.objects.create(name="Logs", slug="logs")
